@@ -160,6 +160,7 @@ function rutaPermitidaOrganizador(method, p) {
     if (m === 'POST') {
         return p === '/api/eventos/crear'
             || p === '/api/cupones/crear'
+            || /^\/api\/cupones\/suspender\/[^/]+$/.test(p)
             || p === '/api/ventas/procesar'
             || p === '/api/entradas/enviar-email'
             || p === '/api/puerta/validar';
@@ -185,7 +186,7 @@ function reglaDeRuta(method, p) {
     if (p === '/api/usuarios/crear') return 'admin';
     if (p === '/api/config/email-informe') return 'admin';
     if (p === '/api/eventos/crear' || p.startsWith('/api/eventos/editar/') || p.startsWith('/api/eventos/eliminar/')) return 'admin';
-    if (p === '/api/cupones/crear') return 'admin';
+    if (p === '/api/cupones/crear' || p.startsWith('/api/cupones/suspender/')) return 'admin';
     if (p.startsWith('/api/reportes/') || p === '/api/eventos/reporte-general') return 'admin';
     if (p === '/api/puerta/validar') return 'puerta';
     return 'usuario';
@@ -483,6 +484,7 @@ async function inicializarTablasDB() {
             } catch (e) {
                 // Si la columna ya existe, se ignora el error de forma segura
             }
+        try { await db.execute("ALTER TABLE cupones ADD COLUMN suspendido INTEGER DEFAULT 0"); } catch (e) { /* ya existe */ }
         await db.execute(`
             CREATE TABLE IF NOT EXISTS asientos (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -851,6 +853,38 @@ app.post('/api/cupones/crear', async (req, res) => {
     }
 });
 
+// Cuántas entradas se vendieron (o están reservadas en una venta en curso) con este cupón.
+// La venta guarda el texto de la lista: "CODIGO (10% OFF)", por eso se compara por el código.
+async function usosDeCupon(cupon) {
+    const cod = String(cupon.codigo || '').toUpperCase();
+    const coincide = (t) => { const x = String(t || '').trim().toUpperCase(); return x !== '' && (x === cod || x.startsWith(cod + ' (')); };
+    const v = await db.execute({ sql: "SELECT cupon_codigo FROM ventas WHERE evento_id = ? AND cupon_codigo IS NOT NULL AND cupon_codigo <> ''", args: [cupon.evento_id] });
+    const a = await db.execute({ sql: "SELECT cupon_codigo FROM asientos WHERE evento_id = ? AND cupon_codigo IS NOT NULL AND cupon_codigo <> ''", args: [cupon.evento_id] });
+    // La entrada vendida figura en ambas tablas: se toma el mayor, no la suma.
+    return Math.max(v.rows.filter(r => coincide(r.cupon_codigo)).length, a.rows.filter(r => coincide(r.cupon_codigo)).length);
+}
+
+// Suspender: el cupón deja de poder usarse en ventas nuevas, pero queda registrado. Se puede reactivar.
+app.post('/api/cupones/suspender/:id', async (req, res) => {
+    try {
+        const cRes = await db.execute({ sql: "SELECT * FROM cupones WHERE id = ?", args: [req.params.id] });
+        if (cRes.rows.length === 0) return res.status(404).json({ exito: false, mensaje: 'Cupón no encontrado.' });
+        const cupon = cRes.rows[0];
+        if (esOrganizador(req)) {
+            const ev = await db.execute({ sql: "SELECT fecha, hora FROM eventos WHERE id = ?", args: [cupon.evento_id] });
+            if (ev.rows.length === 0 || eventoCerrado(ev.rows[0])) {
+                return res.status(403).json({ exito: false, mensaje: 'No podés modificar cupones de un evento cerrado.' });
+            }
+        }
+        const suspender = req.body?.suspendido === false || req.body?.suspendido === 0 ? 0 : 1;
+        await db.execute({ sql: "UPDATE cupones SET suspendido = ? WHERE id = ?", args: [suspender, req.params.id] });
+        return res.json({ exito: true, suspendido: suspender === 1, mensaje: suspender ? 'Cupón suspendido: ya no se puede usar.' : 'Cupón reactivado.' });
+    } catch (e) {
+        console.error('Error al suspender cupón:', e);
+        return res.status(500).json({ exito: false, mensaje: 'Error al suspender el cupón' });
+    }
+});
+
 app.delete('/api/cupones/eliminar/:id', async (req, res) => {
     const { id } = req.params;
     const rol = (req.body?.rol || req.query?.rol || '').toLowerCase();
@@ -870,7 +904,15 @@ app.delete('/api/cupones/eliminar/:id', async (req, res) => {
                 }
             }
 
-                if (cupon.fecha_creacion) {
+            const usos = await usosDeCupon(cupon);
+            if (usos > 0) {
+                return res.status(409).json({
+                    exito: false, usado: true, usos,
+                    mensaje: `Este cupón ya se usó en ${usos} entrada${usos === 1 ? '' : 's'}, por eso no se puede eliminar. Podés suspenderlo para que no se use más.`
+                });
+            }
+
+            if (cupon.fecha_creacion) {
                 const minutosTranscurridos = (new Date() - new Date(cupon.fecha_creacion)) / (1000 * 60);
                 if (minutosTranscurridos > 15) {
                     return res.status(403).json({ 
@@ -948,7 +990,9 @@ app.get('/api/cupones/evento/:eventoId', async (req, res) => {
                 if (evC.rows.length === 0 || eventoCerrado(evC.rows[0])) return res.json([]);
             }
             const result = await db.execute({ sql: "SELECT * FROM cupones WHERE evento_id = ?", args: [eventoId] });
-            return res.json(result.rows);
+            const conUsos = [];
+            for (const c of result.rows) conUsos.push({ ...c, suspendido: Number(c.suspendido) === 1 ? 1 : 0, usos: await usosDeCupon(c) });
+            return res.json(conUsos);
         } catch (e) { return res.status(500).json({ exito: false, mensaje: 'Error al obtener cupones' }); }
     } else {
         res.json(cuponesMemoria.filter(c => c.evento_id === eventoId));
@@ -1031,6 +1075,7 @@ async function buscarCuponDeVenta(eventoId, texto) {
         : cuponesMemoria.filter(c => c.evento_id === eventoId);
     const etiqueta = (c) => `${c.codigo} (${Number(c.porcentaje) > 0 ? `${c.porcentaje}% OFF` : `$${c.monto_fijo} OFF`})`;
     const cupon = lista.find(c => etiqueta(c) === t) || lista.find(c => t.toUpperCase().startsWith(String(c.codigo).toUpperCase() + ' ('));
+    if (cupon && Number(cupon.suspendido) === 1) return { cupon, valido: false, suspendido: true };
     return { cupon: cupon || null, valido: !!cupon };
 }
 function montoCoincide(enviado, esperado) {
@@ -1099,7 +1144,7 @@ app.post('/api/ventas/procesar', async (req, res) => {
             }
 
             const bc = await buscarCuponDeVenta(venta.evento_id, cuponCodigo);
-            if (!bc.valido) return res.status(400).json({ exito: false, mensaje: 'El cupón seleccionado ya no es válido para este evento.' });
+            if (!bc.valido) return res.status(400).json({ exito: false, mensaje: bc.suspendido ? 'Este cupón está suspendido y ya no se puede usar.' : 'El cupón seleccionado ya no es válido para este evento.' });
             const errCupon = errorCuponDe2(bc.cupon, asientos.length);
             if (errCupon) return res.status(400).json({ exito: false, mensaje: errCupon });
             const montos = repartirDescuento(asientos.map(a => a.precio), bc.cupon);
@@ -1199,7 +1244,7 @@ app.post('/api/ventas/procesar', async (req, res) => {
             for (let k = 0; k < sobreCant; k++) asientos.push({ id: null, codigoAsiento: null, tipoZona: 'Sobreventa', precio: precioVigente(evMem, 'General'), _sobre: true });
         }
         const bcMem = await buscarCuponDeVenta(venta.evento_id, cuponCodigo);
-        if (!bcMem.valido) return res.status(400).json({ exito: false, mensaje: 'El cupón seleccionado ya no es válido para este evento.' });
+        if (!bcMem.valido) return res.status(400).json({ exito: false, mensaje: bcMem.suspendido ? 'Este cupón está suspendido y ya no se puede usar.' : 'El cupón seleccionado ya no es válido para este evento.' });
         const errCuponMem = errorCuponDe2(bcMem.cupon, asientos.length);
         if (errCuponMem) return res.status(400).json({ exito: false, mensaje: errCuponMem });
         const montos = repartirDescuento(asientos.map(precioDe), bcMem.cupon);
